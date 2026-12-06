@@ -31,24 +31,23 @@ func ownerDigest(value string) string {
 }
 
 func ownerProduct(product, plan string) string {
-	switch strings.ToLower(strings.TrimSpace(product)) {
-	case "gpt", "chatgpt":
+	product = strings.ToLower(strings.TrimSpace(product))
+	if product == "chatgpt" {
 		return "gpt"
-	case "grok", "x", "claude":
-		return strings.ToLower(strings.TrimSpace(product))
-	case "":
-		plan = strings.ToLower(strings.TrimSpace(plan))
-		for _, prefix := range []string{"grok", "x", "claude"} {
-			if strings.HasPrefix(plan, prefix+"_") {
-				return prefix
-			}
-		}
-		// Legacy ChatGPT previews can omit the product. Ambiguous plans must
-		// take the restricted path so a missing field never bypasses the rule.
-		return "gpt"
-	default:
+	}
+	if cardplatform.IsDirectProduct(product) {
+		return product
+	}
+	if product != "" {
 		return ""
 	}
+	prefix, _, prefixed := strings.Cut(strings.ToLower(strings.TrimSpace(plan)), "_")
+	if prefixed && cardplatform.IsDirectProduct(prefix) {
+		return prefix
+	}
+	// Legacy ChatGPT previews can omit the product. Ambiguous plans must
+	// take the restricted path so a missing field never bypasses the rule.
+	return "gpt"
 }
 
 func rememberOwnerPreview(ctx context.Context, raw json.RawMessage, device string) error {
