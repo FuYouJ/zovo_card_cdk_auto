@@ -96,10 +96,9 @@ func CardPlatformBalance(c *gin.Context) {
 	c.JSON(http.StatusOK, bal)
 }
 
-// issueProduct 发码产品线：显式传入优先（只认 gpt / x / grok / claude），否则按档位键推断。
+// issueProduct 发码产品线：显式传入优先（gpt / x / grok / claude / gemini / devin / nous），否则按档位键推断。
 func issueProduct(explicit, plan string) string {
-	switch p := strings.ToLower(strings.TrimSpace(explicit)); p {
-	case "gpt", "x", "grok", "claude":
+	if p := strings.ToLower(strings.TrimSpace(explicit)); cardplatform.IsDirectProduct(p) {
 		return p
 	}
 	if cardplatform.IsXPremiumPlan(plan) {
@@ -111,6 +110,15 @@ func issueProduct(explicit, plan string) string {
 	if cardplatform.IsClaudePlan(plan) {
 		return "claude"
 	}
+	if cardplatform.IsGeminiPlan(plan) {
+		return "gemini"
+	}
+	if cardplatform.IsDevinPlan(plan) {
+		return "devin"
+	}
+	if cardplatform.IsNousPlan(plan) {
+		return "nous"
+	}
 	return "gpt"
 }
 
@@ -119,7 +127,7 @@ func issueProduct(explicit, plan string) string {
 func CardPlatformIssueCDKs(c *gin.Context) {
 	var req struct {
 		Plan string `json:"plan"`
-		// Product gpt / x / grok。不传按档位键推断（老前端只传 plan）。
+		// Product gpt / x / grok / claude / gemini / devin / nous。不传按档位键推断（老前端只传 plan）。
 		Product          string `json:"product"`
 		Count            int    `json:"count"`
 		FundingConfirmed bool   `json:"funding_confirmed"`
@@ -152,6 +160,15 @@ func CardPlatformIssueCDKs(c *gin.Context) {
 	}
 	if product == "claude" {
 		plan = cardplatform.ClaudeBarePlan(plan)
+	}
+	if product == "gemini" {
+		plan = cardplatform.GeminiBarePlan(plan)
+	}
+	if product == "devin" {
+		plan = cardplatform.DevinBarePlan(plan)
+	}
+	if product == "nous" {
+		plan = cardplatform.NousBarePlan(plan)
 	}
 	if cli := cardplatform.NewFromSettings(); cli != nil {
 		if plans, err := cli.GetPlans(c.Request.Context(), product); err == nil && plans != nil && len(plans.Plans) > 0 {
@@ -196,10 +213,17 @@ func CardPlatformIssueCDKs(c *gin.Context) {
 	var issuePrefs []cardplatform.IssueCardPref
 	pref, hasSitePref := issuePrefFromSite()
 	payCountry := strings.ToUpper(strings.TrimSpace(req.PaymentCountry))
+	// Grok 卡台开放多区（US/HK/NG/MX/BR/IL，币种恒 USD）：在区集合内照传，空或不认识的落 US
+	// （与卡台 applyFlatUSDPaymentRegion 同口径）。原来一律钉 US，其余五区的 Grok 码发不出来。
 	if product == "grok" {
-		payCountry = "US"
+		payCountry = cardplatform.GrokPaymentCountry(payCountry)
 	}
 	if product == "claude" {
+		payCountry = "US"
+	}
+	// Nous/Hermes 恒价 USD：卡台对 nous 用的是 GPT 地区表（空=PH），这里显式钉 US，
+	// 与卡台前端的 fixedRegion US 一致，免得码上落成菲律宾。
+	if product == "nous" {
 		payCountry = "US"
 	}
 	if product == "x" {
@@ -226,6 +250,15 @@ func CardPlatformIssueCDKs(c *gin.Context) {
 	}
 	if product == "claude" {
 		wirePlan = cardplatform.ClaudeIssuePlan(plan)
+	}
+	if product == "gemini" {
+		wirePlan = cardplatform.GeminiIssuePlan(plan)
+	}
+	if product == "devin" {
+		wirePlan = cardplatform.DevinIssuePlan(plan)
+	}
+	if product == "nous" {
+		wirePlan = cardplatform.NousIssuePlan(plan)
 	}
 	if len(issuePrefs) > 0 {
 		res, err = cli.IssueCDKs(c.Request.Context(), wirePlan, req.Count, idem, issuePrefs[0])
@@ -1049,7 +1082,8 @@ func PublicCDKPreflight(c *gin.Context) {
 		}
 	}
 	sess := extractCredentialSession(body["credential"])
-	if sess != "" && !cardplatform.IsXPremiumCredential(sess) && !cardplatform.IsGrokCredential(sess) && (code != "" || tok != "") {
+	// 只给 GPT session 绑卡密（账单页查 ChatGPT 发票用）；X/Grok/Claude 等登录态不落本站库。
+	if sess != "" && !cardplatform.IsXPremiumCredential(sess) && !cardplatform.IsGrokCredential(sess) && !cardplatform.IsClaudeCredential(sess) && (code != "" || tok != "") {
 		if err := db.BindCDKSession(code, tok, sess); err != nil {
 			log.Printf("[cdk-preflight] bind session failed code=%s tok=%s: %v", code, shortTok(tok), err)
 		}
@@ -1433,8 +1467,14 @@ func extractCredentialSession(cred any) string {
 					return ""
 				}
 			}
+			return s
 		}
-		return s
+		// 非 JSON 只认 GPT 的裸五段 JWE。其它产品的登录态（Gemini cookie 串、Devin auth1_、
+		// Hermes nas-session / 邮箱----链接、账号密码…）都不是 GPT session，不落本站库。
+		if strings.HasPrefix(s, "eyJ") && len(strings.Split(s, ".")) == 5 {
+			return s
+		}
+		return ""
 	}
 	// 不再单独接受 accessToken 字段
 	return ""

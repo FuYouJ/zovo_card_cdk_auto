@@ -8,6 +8,7 @@ import { effectScope } from 'vue'
 const root=fileURLToPath(new URL('..',import.meta.url))
 const storage=new Map()
 globalThis.localStorage=globalThis.sessionStorage={getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}
+globalThis.document = { documentElement: {} }
 let confirmation=true, answer, resolveResponse, calls=[]
 globalThis.__graceTest={confirm:async()=>confirmation}
 globalThis.fetch=async(path,init)=>{
@@ -17,18 +18,32 @@ globalThis.fetch=async(path,init)=>{
  return {ok:true,text:async()=>JSON.stringify({code:0,data:body})}
 }
 const mocks={
- 'vue-router':'export const useRoute=()=>({query:{}})',
- 'vue-i18n':'export const useI18n=()=>({t:k=>k})',
+ 'vue-router':'export const useRoute=()=>({query:{}}); export const useRouter=()=>({})',
+ 'vue-i18n':'export const useI18n=()=>({t:k=>k}); export const createI18n=()=>({global:useI18n()})',
  '../../lib/dialog':'export const dialog={confirm:globalThis.__graceTest.confirm,toast(){}}',
- '../../components/LanguageToggle.vue':'export default {}',
- '../../components/ThemeToggle.vue':'export default {}',
- '../../components/RedeemModeTabs.vue':'export default {}',
 }
 const {descriptor}=parse(readFileSync(resolve(root,'src/views/user/RechargeView.vue'),'utf8'))
 const compiled=compileScript(descriptor,{id:'grace-test'})
 const tmp=mkdtempSync(resolve(root,'.grace-test-')),scope=effectScope()
 try{
- await build({stdin:{contents:compiled.content,resolveDir:resolve(root,'src/views/user'),loader:'ts'},outfile:resolve(tmp,'component.mjs'),bundle:true,platform:'node',format:'esm',external:['vue'],plugins:[{name:'mocks',setup(b){b.onResolve({filter:/.*/},a=>a.path in mocks?{path:a.path,namespace:'mock'}:undefined);b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'js'}))}}]})
+ await build({
+   stdin: { contents: compiled.content, resolveDir: resolve(root, 'src/views/user'), loader: 'ts' },
+   outfile: resolve(tmp, 'component.mjs'),
+   bundle: true, platform: 'node', format: 'esm', external: ['vue'],
+   plugins: [{
+     name: 'mocks',
+     setup(b) {
+       b.onResolve({ filter: /.*/ }, ({ path }) => {
+         if (path in mocks || path.endsWith('.vue')) return { path, namespace: 'mock' }
+       })
+       // This test exercises setup state without rendering child components.
+       b.onLoad({ filter: /.*/, namespace: 'mock' }, ({ path }) => ({
+         contents: mocks[path] ?? 'export default {}',
+         loader: 'js',
+       }))
+     },
+   }],
+ })
  const {default:component}=await import(pathToFileURL(resolve(tmp,'component.mjs')).href)
  const vm=scope.run(()=>component.setup({}, {expose(){}}))
  const ready=()=>{vm.invalidatePreflight();vm.account.value={...vm.account.value,checked:true,currentPlan:'plus',subscriptionHasActive:true,subscriptionIsDelinquent:true};vm.redemptionToken.value='synthetic-redemption';vm.preflightToken.value='synthetic-old';vm.step.value=3}
@@ -44,4 +59,4 @@ try{
  vm.sessionRaw.value='another-synthetic-session';resolveResponse({status:'cleared',preflight:refreshed});await pending
  assert.equal(vm.preflightToken.value,'');assert.equal(vm.account.value.checked,false)
  console.log('CDK grace UI: consent, refreshed state, no redemption, pending, double click, stale response PASS')
-} finally {scope.stop();rmSync(tmp,{recursive:true});delete globalThis.__graceTest;delete globalThis.fetch;delete globalThis.localStorage;delete globalThis.sessionStorage}
+} finally {scope.stop();rmSync(tmp,{recursive:true});delete globalThis.__graceTest;delete globalThis.fetch;delete globalThis.localStorage;delete globalThis.sessionStorage;delete globalThis.document}

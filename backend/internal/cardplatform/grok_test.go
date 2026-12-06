@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestGrokCatalogueIsProductScopedAndUSOnly(t *testing.T) {
+func TestGrokCatalogueIsProductScopedAndFiltersGenericRegions(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/openapi/v1/gpt-direct/plans" || r.URL.Query().Get("product") != "grok" {
 			t.Errorf("wrong product request %s", r.URL.String())
@@ -27,7 +27,7 @@ func TestGrokCatalogueIsProductScopedAndUSOnly(t *testing.T) {
 		t.Fatalf("bad Grok catalogue %+v", rows)
 	}
 	if len(plans.PaymentRegions) != 1 || plans.PaymentRegions[0].Country != "US" {
-		t.Fatalf("Grok must be US/USD only, got %+v", plans.PaymentRegions)
+		t.Fatalf("Grok must exclude the unsupported PH/PHP region, got %+v", plans.PaymentRegions)
 	}
 }
 

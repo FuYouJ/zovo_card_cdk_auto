@@ -14,6 +14,7 @@
       </div>
       <p v-if="!mythicPresentation" class="hint-line text-sm text-muted mb-3">{{ t('xPremium.batchHint') }}</p>
       <p v-if="!mythicPresentation" class="hint-line text-sm text-muted mb-3">{{ t('grok.batchHint') }}</p>
+      <p v-if="!mythicPresentation" class="hint-line text-sm text-muted mb-3">{{ t('batch.credProductsHint') }}</p>
 
       <div class="card space-y-4">
         <div v-if="mythicPresentation" class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -36,11 +37,20 @@
         <!-- input phase -->
         <template v-if="phase === 'input'">
           <div>
-            <label class="block text-sm font-medium text-ink mb-1.5">
-              {{ t('batch.cdkListLabel', { max: BATCH_MAX_KEYS }) }}
-            </label>
+            <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+              <label for="batch-cdk-input" class="block text-sm font-medium text-ink">
+                {{ t('batch.cdkListLabel', { max: BATCH_MAX_KEYS }) }}
+              </label>
+              <button type="button" class="btn-secondary !py-1" :disabled="verifying" @click="pasteBatchCdks">
+                {{ t('m19.pasteBtn') }}
+              </button>
+            </div>
             <textarea
+              id="batch-cdk-input"
               v-model="cdkText"
+              spellcheck="false"
+              @keydown.meta.enter.prevent="handleVerifyBatch"
+              @keydown.ctrl.enter.prevent="handleVerifyBatch"
               rows="6"
               class="input mono text-sm min-h-[120px]"
               :placeholder="t('batch.cdkPlaceholder')"
@@ -50,6 +60,9 @@
               <span v-if="parsedCdks.length > 100" class="text-warn">
                 · {{ t('batch.cdkQueueHint') }}
               </span>
+            </p>
+            <p v-if="mythicPresentation" class="mt-1 text-xs text-subtle">
+              {{ t('xPremium.batchHint') }} {{ t('grok.batchHint') }} {{ t('batch.credProductsHint') }}
             </p>
           </div>
 
@@ -81,6 +94,7 @@
             :import-msg="importMsg"
             :importing="importing"
             @pick="onPickFile"
+            v-model:cred-text="credText"
             @clear="clearSessionPool"
           />
 
@@ -155,6 +169,7 @@
               :import-msg="importMsg"
               :importing="importing"
               @pick="onPickFile"
+              v-model:cred-text="credText"
               @clear="clearSessionPool"
             />
           </div>
@@ -203,7 +218,7 @@
                 v-model="sessionInput"
                 rows="5"
                 class="input mono text-xs min-h-[100px]"
-                :placeholder="t('batch.sessionPlaceholder')"
+                :placeholder="currentItem.credProduct ? t(currentItem.credProduct + '.placeholder') : t('batch.sessionPlaceholder')"
                 :disabled="submitting || autoSubmitting"
                 @input="sessionError = ''"
               />
@@ -353,6 +368,8 @@ import RedeemPresentation from '../../redeem-presentation/components/RedeemPrese
 import { batchPhase, mythicPresentation, queryCard } from '../../redeem-presentation/adapter'
 import { maskRedeemCode } from '../../redeem-presentation/utils/redeemCard'
 import { isGrokCredential } from '../../lib/grok'
+import { cdkTargetPlan, credNeedsPreflight, credProductForPlan, credentialEmail, normalizeCredential, type CredProduct } from '../../lib/cred-product'
+import { preflightSkippable } from '../../lib/gemini-login'
 import {
   AUTO_SUBMIT_CONCURRENCY,
   BATCH_MAX_KEYS,
@@ -360,6 +377,7 @@ import {
   VERIFY_CONCURRENCY,
   accessTokenFromSession,
   checkSessionForCdk,
+  credentialPoolFromLines,
   exportSuccessWorkbook,
   extractCdkSession,
   mapPool,
@@ -399,6 +417,10 @@ interface BatchItem {
   gptPassword: string
   emailPassword: string
   error: string
+  /** 码的产品线（卡台预览 product），GPT/老卡台为空 */
+  product: string
+  /** 凭据式产品（grok/gemini/claude/devin/nous）；GPT / X 为空 */
+  credProduct: CredProduct | ''
 }
 
 function extractCardLastFour(order: any): string {
@@ -422,6 +444,14 @@ const phase = ref<'input' | 'run'>('input')
 const credMode = ref<'session' | 'mailbox'>('session')
 const cdkText = ref('')
 const mailboxText = ref('')
+// 凭据列表（逐条登录态，第 N 条配第 N 张有效卡密）。非空时覆盖 Excel 导入的凭据池。
+const credText = ref('')
+watch(credText, (text) => {
+  if (!text.trim()) return
+  sessionPool.value = credentialPoolFromLines(text)
+  importMsg.value = `已从凭据列表识别 ${sessionPool.value.length} 条登录态`
+  lastFilledItemId.value = null
+})
 const items = ref<BatchItem[]>([])
 const verifying = ref(false)
 const sessionInput = ref('')
@@ -728,12 +758,24 @@ async function onPickMailboxFile(e: Event) {
 }
 
 function clearSessionPool() {
+  credText.value = ''
   sessionPool.value = []
   importMsg.value = ''
   sessionInput.value = ''
 }
 
+async function pasteBatchCdks() {
+  try {
+    const text = (await navigator.clipboard.readText()).trim()
+    if (!text) return
+    cdkText.value = cdkText.value.trim() ? `${cdkText.value.trimEnd()}\n${text}` : text
+  } catch {
+    // The textarea still accepts manual paste if clipboard access is unavailable.
+  }
+}
+
 async function handleVerifyBatch() {
+  if (verifying.value) return
   const keys = parseCdks(cdkText.value)
   if (!keys.length) return
   if (keys.length > BATCH_MAX_KEYS) {
@@ -761,6 +803,8 @@ async function handleVerifyBatch() {
     gptPassword: '',
     emailPassword: '',
     error: '',
+    product: '',
+    credProduct: '' as const,
   }))
   items.value = list
   phase.value = 'run'
@@ -794,12 +838,15 @@ async function handleVerifyBatch() {
           }
         }
         const body = data?.data || data || {}
+        const product = String(body.product || '').toLowerCase()
         return {
           ...item,
           status: 'waiting_session' as const,
           verifyMsg: '有效',
           planLabel: planLabelOf(body),
           redemptionToken: token,
+          product,
+          credProduct: credProductForPlan(cdkTargetPlan(planLabelOf(body), product)),
         }
       } catch {
         return {
@@ -823,6 +870,25 @@ async function submitOne(
     | { mode: 'session'; session: string; imported?: ImportedSession }
     | { mode: 'mailbox'; email: string; password: string },
 ): Promise<'ok' | 'fail'> {
+  // 凭据式产品（Gemini/Claude/Devin/Hermes，及卡台标了 product 的 Grok）：按码的产品校验登录态。
+  // 邮箱模式下把 邮箱----密码 拼回一条凭据（Gemini/Devin 账密、Hermes 邮箱----接邮件链接 都是这个形态）。
+  if (item.credProduct) {
+    const raw = credential.mode === 'session' ? credential.session : `${credential.email.trim()}----${credential.password}`
+    const session = normalizeCredential(item.credProduct, raw)
+    if (!session) {
+      const msg = t(item.credProduct + '.invalid')
+      updateItem(item.id, { status: 'failed', progressMsg: msg, error: msg })
+      return 'fail'
+    }
+    const email = credentialEmail(session) || (credential.mode === 'session' ? credential.imported?.email || '' : credential.email.trim())
+    updateItem(item.id, {
+      status: 'submitting',
+      email,
+      progressMsg: credNeedsPreflight(item.credProduct) ? '账号预检…' : '提交兑换…',
+      error: '',
+    })
+    return runPreflightRedeem(item, { mode: 'session', session }, email, item.credProduct)
+  }
   if (credential.mode === 'session') {
     const check = checkSessionForCdk(credential.session)
     if (!check.ok) {
@@ -873,8 +939,11 @@ async function runPreflightRedeem(
     | { mode: 'session'; session: string }
     | { mode: 'mailbox'; email: string; password: string },
   fallbackEmail: string,
+  credProduct: CredProduct | '' = '',
 ): Promise<'ok' | 'fail'> {
   let redemptionToken = item.redemptionToken
+  // 老卡台预览不带 product 时，Grok 码只能按登录态形状认（sso= cookie）。
+  if (!credProduct && credential.mode === 'session' && isGrokCredential(credential.session)) credProduct = 'grok'
   try {
     if (!redemptionToken) {
       const preview = await api('/api/v1/public/cdk/preview', {
@@ -900,35 +969,40 @@ async function runPreflightRedeem(
       updateItem(item.id, { redemptionToken })
     }
 
-    const { r, data } = await api('/api/v1/public/cdk/preflight', {
-      method: 'POST',
-      body: JSON.stringify({
-        code: item.cardKey,
-        redemption_token: redemptionToken,
-        credential,
-      }),
-    })
-    if (!r.ok || (data && typeof data.code === 'number' && data.code !== 0)) {
-      const msg = String(data?.error || data?.msg || data?.message || '预检失败')
-      updateItem(item.id, { status: 'failed', progressMsg: msg, error: msg })
-      return 'fail'
-    }
-    const body = data?.data && typeof data.data === 'object' ? data.data : data || {}
-    const preflightToken = String(body.preflight_token || data?.preflight_token || '')
-    // Grok 码：预检不产票，兑换直接带登录态；卡台给出的拦截原因（登录态失效/已有订阅）直接判失败。
-    const grok = credential.mode === 'session' && isGrokCredential(credential.session)
-    const blocking = grok ? String(body.blocking_reason || '') : ''
-    if (blocking) {
-      updateItem(item.id, { status: 'failed', progressMsg: blocking, error: blocking })
-      return 'fail'
-    }
-    if (!preflightToken && !grok) {
-      updateItem(item.id, {
-        status: 'failed',
-        progressMsg: '未返回 preflight_token',
-        error: '未返回 preflight_token',
+    // 凭据式产品的预检只读查号、不产票；老卡台/查号服务忙（PREFLIGHT_UNSUPPORTED / PREFLIGHT_UNAVAILABLE）就跳过，直接带登录态兑换。
+    let body: any = {}
+    let preflightToken = ''
+    if (!credProduct || credNeedsPreflight(credProduct)) {
+      const { r, data } = await api('/api/v1/public/cdk/preflight', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: item.cardKey,
+          redemption_token: redemptionToken,
+          credential,
+        }),
       })
-      return 'fail'
+      const skipped = !!credProduct && !r.ok && preflightSkippable(data)
+      if (!skipped && (!r.ok || (data && typeof data.code === 'number' && data.code !== 0))) {
+        const msg = String(data?.error || data?.msg || data?.message || '预检失败')
+        updateItem(item.id, { status: 'failed', progressMsg: msg, error: msg })
+        return 'fail'
+      }
+      if (!skipped) body = data?.data && typeof data.data === 'object' ? data.data : data || {}
+      preflightToken = String(body.preflight_token || data?.preflight_token || '')
+      // Grok / Claude 码：预检只读查号不产票，兑换直接带登录态；卡台给出的拦截原因（登录态失效/已有订阅）直接判失败。
+      const blocking = credProduct ? String(body.blocking_reason || '') : ''
+      if (blocking) {
+        updateItem(item.id, { status: 'failed', progressMsg: blocking, error: blocking })
+        return 'fail'
+      }
+      if (!preflightToken && !credProduct) {
+        updateItem(item.id, {
+          status: 'failed',
+          progressMsg: '未返回 preflight_token',
+          error: '未返回 preflight_token',
+        })
+        return 'fail'
+      }
     }
     const email = String(body.email || body.account_email || fallbackEmail || '')
     updateItem(item.id, { email, progressMsg: '预检通过，提交兑换…' })
@@ -936,7 +1010,7 @@ async function runPreflightRedeem(
     const client_request_id = `batch-${deviceId.slice(0, 8)}-${Date.now()}-${item.id}`
     const redeem = await api('/api/v1/public/cdk/redeem', {
       method: 'POST',
-      body: JSON.stringify(grok
+      body: JSON.stringify(credProduct
         ? { redemption_token: redemptionToken, credential, client_request_id }
         : { redemption_token: redemptionToken, preflight_token: preflightToken, client_request_id }),
     })
@@ -1020,7 +1094,11 @@ async function handleSubmitSession() {
     return
   }
 
-  const check = checkSessionForCdk(raw)
+  // 凭据式产品按码的产品校验（Gemini cookie / 账密、Claude sk、Devin auth1_、Hermes nas-session…），不走 GPT Session 规则。
+  const cp = currentItem.value.credProduct
+  const check = cp
+    ? (normalizeCredential(cp, raw) ? { ok: true, error: '' } : { ok: false, error: t(cp + '.invalid') })
+    : checkSessionForCdk(raw)
   if (!check.ok) {
     sessionError.value = check.error
     return
@@ -1151,6 +1229,7 @@ function resetAll() {
   items.value = []
   cdkText.value = ''
   mailboxText.value = ''
+  credText.value = ''
   mailboxPool.value = []
   sessionPool.value = []
   importMsg.value = ''

@@ -53,6 +53,9 @@
             <el-radio-button value="x">X Premium</el-radio-button>
             <el-radio-button value="grok">Grok</el-radio-button>
             <el-radio-button value="claude">Claude</el-radio-button>
+            <el-radio-button value="gemini">Gemini</el-radio-button>
+            <el-radio-button value="devin">Devin</el-radio-button>
+            <el-radio-button value="nous">Hermes</el-radio-button>
           </el-radio-group>
         </div>
         <div class="issue-row issue-row--top">
@@ -93,7 +96,7 @@
                placeholder「Select」——中文界面里突兀，更要命的是「不选就是菲律宾」
                这个信息在下拉展开前完全看不到，操作者会以为自己还没选地区。 -->
           <el-select v-model="form.payment_country" :persistent="false" size="small" style="width: 180px"
-                     :placeholder="directProduct === 'x' ? '默认(日本)' : directProduct === 'grok' ? '美国(USD 固定价)' : directProduct === 'claude' ? '美国(USD 固定价)' : '默认(菲律宾)'">
+                     :placeholder="regionPlaceholder">
             <el-option v-if="directProduct === 'gpt'" label="默认(菲律宾)" value="" />
             <el-option v-for="r in paymentRegions" :key="r.country"
                        :label="`${regionLabel(r.country)} (${r.currency})`" :value="r.country" />
@@ -425,6 +428,8 @@ const form = reactive({
 const paymentRegions = ref<Array<{ country: string; currency: string }>>([])
 const REGION_NAMES: Record<string, string> = {
   PH: '菲律宾', US: '美国', JP: '日本', CL: '智利', EG: '埃及', IN: '印度', KR: '韩国', NG: '尼日利亚', TR: '土耳其',
+  HK: '香港', MX: '墨西哥', BR: '巴西', IL: '以色列', GB: '英国', DE: '德国', SE: '瑞典', CA: '加拿大',
+  CO: '哥伦比亚', CR: '哥斯达黎加', PA: '巴拿马',
 }
 // 没收录的国家码原样显示——比显示空白好，新地区不必等这份表补齐就能用。
 function regionLabel(code: string): string {
@@ -557,7 +562,16 @@ const tableMaxHeight = computed(() => Math.max(420, viewportH.value - 150))
 function sortById(a: any, b: any) { return (Number(a.id) || 0) - (Number(b.id) || 0) }
 function sortByFee(a: any, b: any) { return (Number(a.fee_amount_minor) || 0) - (Number(b.fee_amount_minor) || 0) }
 
-const PRODUCT_LABELS: Record<string, string> = { gpt: 'ChatGPT', x: 'X Premium', grok: 'Grok', claude: 'Claude' }
+const PRODUCT_LABELS: Record<string, string> = { gpt: 'ChatGPT', x: 'X Premium', grok: 'Grok', claude: 'Claude', gemini: 'Gemini', devin: 'Devin', nous: 'Hermes' }
+// 美元固定价且只收美国单的产品：发码固定 US（Claude/Nous 卡台下发的是 GPT 地区表，同样钉 US）。
+// Grok 不在此列：卡台开放 US/HK/NG/MX/BR/IL 多区（币种恒 USD），地区从卡台下发的 payment_regions 选。
+const US_FIXED_PRODUCTS = ['claude', 'nous']
+const regionPlaceholder = computed(() => {
+  const p = directProduct.value
+  if (US_FIXED_PRODUCTS.includes(p)) return '美国(USD 固定价)'
+  if (p === 'x' || p === 'grok' || p === 'gemini' || p === 'devin') return '默认(美国)'
+  return '默认(菲律宾)'
+})
 
 // 档位清单、展示顺序、能不能卖，全部由服务端下发的 registry 决定。
 // ★代理侧不再维护任何档位清单，也不再自己判断可见性★
@@ -1355,11 +1369,12 @@ async function loadMeta() {
       // 卡台不再下发某个地区时，把已选中的收回到「默认」——
       // 否则表单会一直带着一个卡台已经不认的国家码，发码时才被拒。
       if (form.payment_country && !paymentRegions.value.some(r => r.country === form.payment_country)) {
-        form.payment_country = directProduct.value === 'x' ? 'JP' : (directProduct.value === 'grok' || directProduct.value === 'claude') ? 'US' : ''
+        form.payment_country = directProduct.value === 'x' ? 'US' : US_FIXED_PRODUCTS.includes(directProduct.value) ? 'US' : ''
       }
-      if (directProduct.value === 'x' && !form.payment_country) form.payment_country = 'JP'
-      // Grok / Claude 是美元固定价，卡台兑换时一律按 US/USD 收单；这里固定为 US，免得码上印着别的地区。
-      if (directProduct.value === 'grok' || directProduct.value === 'claude') form.payment_country = 'US'
+      // X 默认 US（卡台 2026-10-24 XPASS 改版起默认 US/USD）。
+      if (directProduct.value === 'x' && !form.payment_country) form.payment_country = 'US'
+      // Claude / Hermes 卡台只收 US/USD；这里固定为 US，免得码上印着别的地区。
+      if (US_FIXED_PRODUCTS.includes(directProduct.value)) form.payment_country = 'US'
       pricingVersion.value = d.version ?? null
       priceSource.value = 'live'
     } else {
