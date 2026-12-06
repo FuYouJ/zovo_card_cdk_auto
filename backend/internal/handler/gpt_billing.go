@@ -63,7 +63,9 @@ func queryAccounthubInvoices(email string) (*acchubInvoiceResp, error) {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != 200 {
-		var errResp struct{ Error string `json:"error"` }
+		var errResp struct {
+			Error string `json:"error"`
+		}
 		json.Unmarshal(body, &errResp)
 		return nil, fmt.Errorf("accounthub %d: %s", resp.StatusCode, errResp.Error)
 	}
@@ -149,7 +151,12 @@ func SessionBillingCheck(c *gin.Context) {
 		}
 	}
 
-	res, err := cardplatform.NewFromSettings().CheckSubscription(c.Request.Context(), raw)
+	client, err := authenticatedCardPlatformClient()
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "账单查询凭据暂不可用，请联系站点管理员。"})
+		return
+	}
+	res, err := client.CheckSubscription(c.Request.Context(), raw)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": billingErrMessage(err), "auth_source": "cardplatform"})
 		return
