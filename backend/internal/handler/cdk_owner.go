@@ -6,9 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
+	"math"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -16,7 +21,17 @@ import (
 	"github.com/tuzi/cdk-recharge-system/internal/db"
 )
 
-const restrictedCDKRemarkEnv = "GPT_REDEEM_CARD_REMARK"
+const (
+	restrictedCDKRemarkEnv          = "GPT_REDEEM_CARD_REMARK"
+	restrictedCDKAutoOpenEnv        = "GPT_REDEEM_AUTO_OPEN"
+	restrictedCDKAutoOpenProductEnv = "GPT_REDEEM_AUTO_OPEN_PRODUCT"
+	restrictedCDKAutoOpenAmountEnv  = "GPT_REDEEM_AUTO_OPEN_AMOUNT"
+)
+
+var (
+	gptCardOpenMu   sync.Mutex
+	resolveCDKOwner = configuredCDKOwner
+)
 
 type ownerCDKPreview struct {
 	Token   string    `json:"redemption_token"`
@@ -84,6 +99,191 @@ func rememberOwnerPreview(ctx context.Context, raw json.RawMessage, device strin
 	return db.SaveCDKOwnerPreview(ctx, ownerDigest(preview.Token), ownerDigest(device), product, preview.Plan, expires.Unix(), now.Unix())
 }
 
+func autoOpenGPTCardEnabled() bool {
+	if raw, ok := os.LookupEnv(restrictedCDKAutoOpenEnv); ok {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "":
+		case "0", "false", "no", "off":
+			return false
+		case "1", "true", "yes", "on":
+			return true
+		}
+	}
+	if db.DB != nil {
+		policy := loadSiteRedeemPolicy()
+		if policy.Enabled && !policy.AutoOpenWhenNoCard {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeOpenKeyPart(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+			ch == '.' || ch == '_' || ch == ':' || ch == '-' {
+			b.WriteByte(ch)
+		}
+	}
+	if b.Len() == 0 {
+		return "card"
+	}
+	return b.String()
+}
+
+func autoOpenInitAmount(p cardplatform.ProductInfo) (float64, bool) {
+	amt := p.MinAmount
+	if raw := strings.TrimSpace(os.Getenv(restrictedCDKAutoOpenAmountEnv)); raw != "" {
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v > amt {
+			amt = v
+		}
+	}
+	if amt < 1.0 {
+		amt = 1.0
+	}
+	amt = math.Round(amt*100) / 100
+	if p.MaxAmount > 0 && amt > p.MaxAmount {
+		return 0, false
+	}
+	return amt, true
+}
+
+func loadAllowedGPTCards(ctx context.Context, owner *cardplatform.Client, remark string) (map[int64]bool, int, string) {
+	allowed, err := owner.ActiveCardsWithRemarkPrefix(ctx, remark)
+	if err != nil {
+		return nil, http.StatusBadGateway, "暂时无法核对 GPT 用卡名单，请稍后重试。"
+	}
+	blocked, err := db.ListActiveBlockedCardIDs()
+	if err != nil {
+		return nil, http.StatusServiceUnavailable, "暂时无法核对 GPT 用卡名单，请稍后重试。"
+	}
+	for _, id := range blocked {
+		delete(allowed, id)
+	}
+	return allowed, 0, ""
+}
+
+func openAndTagGPTCard(ctx context.Context, owner *cardplatform.Client, remark, tokenHash string) (int64, int, string) {
+	policy := defaultSiteRedeemPolicy()
+	if db.DB != nil {
+		policy = loadSiteRedeemPolicy()
+	}
+	firstName := strings.TrimSpace(policy.HolderFirst)
+	if firstName == "" {
+		firstName = "GPT"
+	}
+	lastName := strings.TrimSpace(policy.HolderLast)
+	if lastName == "" {
+		lastName = "Direct"
+	}
+
+	var preferred []string
+	strictOnly := false
+	if envProd := strings.TrimSpace(os.Getenv(restrictedCDKAutoOpenProductEnv)); envProd != "" {
+		preferred = []string{envProd}
+		strictOnly = true
+	} else {
+		if code := strings.TrimSpace(policy.ProductCode); code != "" {
+			preferred = append(preferred, code)
+		}
+		if db.DB != nil {
+			if rules, err := db.GetCardSelectionRules(); err == nil {
+				for _, r := range rules {
+					if r.Enabled && strings.TrimSpace(r.PlanKey) != "" {
+						preferred = append(preferred, r.PlanKey)
+					}
+				}
+			}
+		}
+	}
+
+	candidates, err := owner.ResolveAutoOpenGPTProducts(ctx, preferred, strictOnly)
+	if err != nil {
+		return 0, http.StatusBadGateway, "暂时无法获取可自动开卡的产品列表，请稍后重试。"
+	}
+	if len(candidates) == 0 {
+		return 0, http.StatusConflict, "当前没有可用的 GPT 专用卡，且没有支持自动开卡的卡产品。"
+	}
+
+	failedIssuers := make(map[string]bool)
+	attemptedOpen := false
+	for _, p := range candidates {
+		issuerKey := strings.ToLower(strings.TrimSpace(p.Issuer))
+		if issuerKey != "" && failedIssuers[issuerKey] {
+			continue
+		}
+		initAmount, ok := autoOpenInitAmount(p)
+		if !ok {
+			continue
+		}
+		attemptedOpen = true
+		idemKey := "bobi-gpt-open-" + tokenHash[:32] + "-" + sanitizeOpenKeyPart(p.ProductCode)
+		if len(idemKey) > 80 {
+			idemKey = idemKey[:80]
+		}
+		opened, err := owner.OpenCard(ctx, idemKey, cardplatform.OpenCardRequest{
+			ProductCode: p.ProductCode,
+			FirstName:   firstName,
+			LastName:    lastName,
+			InitAmount:  initAmount,
+		})
+		if err != nil {
+			var apiErr *cardplatform.APIError
+			if errors.As(err, &apiErr) {
+				if apiErr.ErrorCode == "channel_unavailable" || apiErr.HTTPStatus == http.StatusServiceUnavailable {
+					if issuerKey != "" {
+						failedIssuers[issuerKey] = true
+					}
+					continue
+				}
+				if apiErr.ErrorCode == "insufficient_balance" {
+					return 0, http.StatusServiceUnavailable, "账户可用余额不足，自动开新卡失败，请联系管理员充值。"
+				}
+			}
+			return 0, http.StatusBadGateway, "自动开新卡失败，请稍后重试。"
+		}
+		if err := owner.SetCardRemark(ctx, opened.ID, remark); err != nil {
+			log.Printf("[gpt-auto-open] set remark failed card_id=%d: %v", opened.ID, err)
+			return 0, http.StatusBadGateway, "已自动开卡但设置 GPT 备注失败，请稍后重试。"
+		}
+		db.WriteAudit("system", "gpt_auto_open_card", fmt.Sprintf("card_id=%d product=%s init_amount=%.2f remark=%s", opened.ID, p.ProductCode, initAmount, remark), "")
+		return opened.ID, 0, ""
+	}
+	if !attemptedOpen {
+		return 0, http.StatusConflict, "当前没有可用的 GPT 专用卡，且没有支持自动开卡的卡产品。"
+	}
+	return 0, http.StatusServiceUnavailable, "当前发卡渠道暂不可用，自动开新卡失败，请稍后重试。"
+}
+
+func pickOrAutoOpenGPTCard(ctx context.Context, owner *cardplatform.Client, plan, remark, tokenHash string) (int64, map[int64]bool, int, string) {
+	gptCardOpenMu.Lock()
+	defer gptCardOpenMu.Unlock()
+
+	allowed, status, msg := loadAllowedGPTCards(ctx, owner, remark)
+	if status != 0 {
+		return 0, nil, status, msg
+	}
+	var card int64
+	if len(allowed) > 0 {
+		var err error
+		card, err = owner.PickExistingGPTCard(ctx, plan, allowed)
+		if err != nil {
+			return 0, nil, http.StatusBadGateway, "卡网选卡预览暂不可用，请稍后重试。"
+		}
+	}
+	if card == 0 {
+		newCardID, openStatus, openMsg := openAndTagGPTCard(ctx, owner, remark, tokenHash)
+		if openStatus != 0 {
+			return 0, nil, openStatus, openMsg
+		}
+		card = newCardID
+		allowed[card] = true
+	}
+	return card, allowed, 0, ""
+}
+
 func redeemByGPTRemark(c *gin.Context, body map[string]any) bool {
 	remark := strings.TrimSpace(os.Getenv(restrictedCDKRemarkEnv))
 	if remark == "" {
@@ -107,32 +307,36 @@ func redeemByGPTRemark(c *gin.Context, body map[string]any) bool {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请先完成 ChatGPT 账号预检。"})
 		return true
 	}
-	owner, err := configuredCDKOwner()
+	owner, err := resolveCDKOwner()
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "ChatGPT 兑换暂不可用，请稍后重试。"})
 		return true
 	}
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	allowed, err := owner.ActiveCardsWithRemarkPrefix(ctx, remark)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "暂时无法核对 GPT 用卡名单，请稍后重试。"})
+	allowed, status, msg := loadAllowedGPTCards(ctx, owner, remark)
+	if status != 0 {
+		c.JSON(status, gin.H{"error": msg})
 		return true
-	}
-	blocked, err := db.ListActiveBlockedCardIDs()
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "暂时无法核对 GPT 用卡名单，请稍后重试。"})
-		return true
-	}
-	for _, id := range blocked {
-		delete(allowed, id)
 	}
 	preflightHash := ownerDigest(preflight)
-	if session.CardID == 0 && len(allowed) > 0 {
-		card, err := owner.PickExistingGPTCard(ctx, session.Plan, allowed)
-		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "卡网选卡预览暂不可用，请稍后重试。"})
-			return true
+	if session.CardID == 0 {
+		var card int64
+		if len(allowed) > 0 {
+			card, err = owner.PickExistingGPTCard(ctx, session.Plan, allowed)
+			if err != nil {
+				c.JSON(http.StatusBadGateway, gin.H{"error": "卡网选卡预览暂不可用，请稍后重试。"})
+				return true
+			}
+		}
+		if card == 0 && autoOpenGPTCardEnabled() {
+			var openStatus int
+			var openMsg string
+			card, allowed, openStatus, openMsg = pickOrAutoOpenGPTCard(ctx, owner, session.Plan, remark, tokenHash)
+			if openStatus != 0 {
+				c.JSON(openStatus, gin.H{"error": openMsg})
+				return true
+			}
 		}
 		if card > 0 {
 			session, err = db.LockCDKOwnerCard(ctx, tokenHash, deviceHash, preflightHash, card, time.Now().Unix())
@@ -150,13 +354,13 @@ func redeemByGPTRemark(c *gin.Context, body map[string]any) bool {
 		c.JSON(http.StatusConflict, gin.H{"error": "已为此卡密提交过兑换，请先查询原订单结果。"})
 		return true
 	}
-	status, raw, err := owner.OwnerCDKRedeem(ctx, cardplatform.OwnerCDKRedeemRequest{
+	redeemStatus, raw, err := owner.OwnerCDKRedeem(ctx, cardplatform.OwnerCDKRedeemRequest{
 		RedemptionToken: token, PreflightToken: preflight, ClientRequestID: "bobi-gpt-" + tokenHash[:40], CardID: session.CardID,
 	}, device)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "兑换结果待确认，请查询原订单，避免重复提交。"})
 		return true
 	}
-	proxyPublicJSON(c, status, raw)
+	proxyPublicJSON(c, redeemStatus, raw)
 	return true
 }

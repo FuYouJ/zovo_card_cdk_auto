@@ -33,7 +33,9 @@ gh release create v1.2.4 cdk-bundle-linux-amd64.tgz cdk-bundle-linux-amd64.tgz.s
 
 ## ChatGPT 专用卡
 
-BOBI 部署设置 `GPT_REDEEM_CARD_REMARK=GPT`，只允许独立站的 ChatGPT 兑换使用当前备注以 `GPT` 开头的有效未归档卡。匹配时忽略大小写和首尾空白，例如 `gpt备用` 和 `GpT-01` 都可入选，`备用GPT` 会被排除。Go 读取卡网的现有卡池调度结果，按卡网排序选取排名最高的合格卡，再通过所有者兑换接口提交指定的 `card_id`。本站拉黑的卡也被排除。选卡名单无法确认或为空时返回错误，避免转到其他卡池。
+BOBI 部署设置 `GPT_REDEEM_CARD_REMARK=GPT`，只允许独立站的 ChatGPT 兑换使用当前备注以 `GPT` 开头的有效未归档卡。匹配时忽略大小写和首尾空白，例如 `gpt备用` 和 `GpT-01` 都可入选，`备用GPT` 会被排除。Go 读取卡网的现有卡池调度结果，按卡网排序选取排名最高的合格卡，再通过所有者兑换接口提交指定的 `card_id`。本站拉黑的卡也被排除。
+
+当找不到可用的 `GPT` 备注卡（包括 0 张匹配卡、匹配卡被拉黑或卡网排期均跳过）且未关闭自动开卡时，后端会按幂等键自动调用卡网开卡接口开出一张新卡，立即将其备注设为 `GPT_REDEEM_CARD_REMARK` 以便后续兑换复用，再锁定该新卡 ID 提交兑换。不会改用非 GPT 备注的既有卡。可通过环境变量 `GPT_REDEEM_AUTO_OPEN=0`（或站点策略关闭 `auto_open_when_no_card`）禁用自动开卡；可选 `GPT_REDEEM_AUTO_OPEN_PRODUCT` 指定产品码、`GPT_REDEEM_AUTO_OPEN_AMOUNT` 指定最低初始开卡金额（美元）。
 
 `GPT_REDEEM_API_ORIGIN` 与公开预览的卡网环境一致，`GPT_REDEEM_API_KEY_FILE` 由 systemd 加载对应环境的加密凭据。卡网要求所有者兑换所用的密钥与卡密签发 App 一致，官网购入且未绑定 App 的卡密也能使用。单张与批量共用同一个兑换处理器。SQLite 只为这段选卡流程保存令牌摘要、短期绑定、预检摘要和选中的卡片 ID，以便重试使用同一张卡。
 

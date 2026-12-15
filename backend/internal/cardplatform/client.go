@@ -1043,18 +1043,23 @@ func MinorToUSD(minor int64) float64 {
 
 // ProductInfo 卡台产品（/openapi/v1/products 返回条目）
 type ProductInfo struct {
-	ID          int64    `json:"id"`
-	ProductCode string   `json:"product_code"`
-	Issuer      string   `json:"issuer"`
-	BIN         string   `json:"bin"`
-	Network     string   `json:"network"`
-	IssuingArea string   `json:"issuing_area"`
-	Scene       string   `json:"scene"`
-	CardGroup   string   `json:"card_group"`
-	Enabled     bool     `json:"enabled"`
-	SuspendedAt string   `json:"suspended_at"` // null → ""
-	Description string   `json:"description"`
-	BinHeads    []string `json:"bin_heads"`
+	ID                   int64    `json:"id"`
+	ProductCode          string   `json:"product_code"`
+	Issuer               string   `json:"issuer"`
+	BIN                  string   `json:"bin"`
+	Network              string   `json:"network"`
+	IssuingArea          string   `json:"issuing_area"`
+	Scene                string   `json:"scene"`
+	CardGroup            string   `json:"card_group"`
+	Enabled              bool     `json:"enabled"`
+	SuspendedAt          string   `json:"suspended_at"` // null → ""
+	Description          string   `json:"description"`
+	BinHeads             []string `json:"bin_heads"`
+	MinAmount            float64  `json:"min_amount"`
+	MaxAmount            float64  `json:"max_amount"`
+	OpenFee              float64  `json:"open_fee"`
+	RestrictedMerchants  []string `json:"restricted_merchants"`
+	GoogleChatGPTBlocked bool     `json:"google_chatgpt_blocked"`
 }
 
 // GetProducts GET /openapi/v1/products — 拉取所有可用卡产品列表

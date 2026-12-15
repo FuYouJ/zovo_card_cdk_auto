@@ -97,3 +97,170 @@ func (c *Client) OwnerCDKRedeem(ctx context.Context, body OwnerCDKRedeemRequest,
 	}
 	return c.doCDK(ctx, http.MethodPost, c.cfg.OpenAPIBase()+"/gpt-direct/cdks/redeem", body, device, c.cfg.APIKey)
 }
+
+type OpenCardRequest struct {
+	ProductCode string  `json:"product_code"`
+	FirstName   string  `json:"first_name"`
+	LastName    string  `json:"last_name"`
+	InitAmount  float64 `json:"init_amount"`
+}
+
+type OpenedCard struct {
+	ID          int64  `json:"id"`
+	ProductCode string `json:"product_code"`
+	Issuer      string `json:"issuer"`
+	Status      string `json:"status"`
+}
+
+func (c *Client) OpenCard(ctx context.Context, idempotencyKey string, req OpenCardRequest) (OpenedCard, error) {
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	req.ProductCode = strings.TrimSpace(req.ProductCode)
+	req.FirstName = strings.TrimSpace(req.FirstName)
+	req.LastName = strings.TrimSpace(req.LastName)
+	if idempotencyKey == "" || req.ProductCode == "" || req.FirstName == "" || req.LastName == "" || req.InitAmount <= 0 {
+		return OpenedCard{}, errors.New("invalid open card parameters")
+	}
+	raw, err := c.doOpenAPI(ctx, http.MethodPost, "/cards/open", req, idempotencyKey)
+	if err != nil {
+		return OpenedCard{}, err
+	}
+	var out OpenedCard
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return OpenedCard{}, err
+	}
+	if out.ID <= 0 {
+		return OpenedCard{}, errors.New("invalid opened card response")
+	}
+	return out, nil
+}
+
+func (c *Client) SetCardRemark(ctx context.Context, cardID int64, remark string) error {
+	if cardID <= 0 {
+		return errors.New("invalid card id")
+	}
+	_, err := c.doOpenAPI(ctx, http.MethodPut, "/cards/"+strconv.FormatInt(cardID, 10)+"/remark", map[string]string{
+		"remark": strings.TrimSpace(remark),
+	}, "")
+	return err
+}
+
+func (c *Client) ResolveAutoOpenGPTProducts(ctx context.Context, preferredCodes []string, strictPreferredOnly bool) ([]ProductInfo, error) {
+	products, err := c.GetProducts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	openable := make(map[string]ProductInfo, len(products))
+	openableOrder := make([]ProductInfo, 0, len(products))
+	for _, p := range products {
+		code := strings.TrimSpace(p.ProductCode)
+		if code == "" || strings.TrimSpace(p.SuspendedAt) != "" {
+			continue
+		}
+		p.ProductCode = code
+		key := strings.ToUpper(code)
+		if _, exists := openable[key]; !exists {
+			openable[key] = p
+			openableOrder = append(openableOrder, p)
+		}
+	}
+
+	eligible := make(map[string]ProductInfo, len(openable))
+	eligibleOrder := make([]ProductInfo, 0, len(openableOrder))
+	directProducts, err := c.GetDirectCardProducts(ctx)
+	if err != nil {
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusNotFound {
+			return nil, err
+		}
+		for _, p := range openableOrder {
+			key := strings.ToUpper(p.ProductCode)
+			eligible[key] = p
+			eligibleOrder = append(eligibleOrder, p)
+		}
+	} else {
+		for _, d := range directProducts {
+			if !d.Usable || !d.AutoOpenAllowed || !d.Enabled || d.Suspended || !d.ChannelOpen {
+				continue
+			}
+			key := strings.ToUpper(strings.TrimSpace(d.ProductCode))
+			p, ok := openable[key]
+			if !ok {
+				continue
+			}
+			if strings.TrimSpace(p.Issuer) == "" {
+				p.Issuer = strings.TrimSpace(d.Issuer)
+			}
+			if strings.TrimSpace(p.BIN) == "" {
+				p.BIN = strings.TrimSpace(d.BIN)
+			}
+			if _, exists := eligible[key]; !exists {
+				eligible[key] = p
+				eligibleOrder = append(eligibleOrder, p)
+			}
+		}
+	}
+
+	out := make([]ProductInfo, 0, len(eligibleOrder))
+	seen := make(map[string]bool, len(eligibleOrder))
+	appendCandidate := func(p ProductInfo) {
+		key := strings.ToUpper(p.ProductCode)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, p)
+		}
+	}
+
+	for _, rawCode := range preferredCodes {
+		key := strings.ToUpper(strings.TrimSpace(rawCode))
+		if key == "" {
+			continue
+		}
+		if p, ok := eligible[key]; ok {
+			appendCandidate(p)
+		}
+	}
+	if strictPreferredOnly {
+		return out, nil
+	}
+
+	if rules, err := c.GetCardRules(ctx, "gpt"); err == nil {
+		for _, rule := range rules {
+			for _, pref := range rule.SelectPriority {
+				segType := strings.ToLower(strings.TrimSpace(pref.SegmentType))
+				segKey := strings.TrimSpace(pref.SegmentKey)
+				if segKey == "" {
+					continue
+				}
+				if segType == "" || segType == "product" {
+					if p, ok := eligible[strings.ToUpper(segKey)]; ok {
+						appendCandidate(p)
+					}
+					continue
+				}
+				if segType == "bin" {
+					prefIssuer := CanonicalCardIssuer(pref.Issuer)
+					for _, p := range eligibleOrder {
+						if strings.TrimSpace(p.BIN) != segKey {
+							continue
+						}
+						if prefIssuer != "" {
+							prodIssuer := CanonicalCardIssuer(p.Issuer)
+							if prodIssuer != "" && prodIssuer != prefIssuer {
+								continue
+							}
+							if prodIssuer == "" && !strings.EqualFold(strings.TrimSpace(p.Issuer), prefIssuer) {
+								continue
+							}
+						}
+						appendCandidate(p)
+					}
+				}
+			}
+		}
+	}
+
+	for _, p := range eligibleOrder {
+		appendCandidate(p)
+	}
+	return out, nil
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 )
 
@@ -64,5 +65,112 @@ func TestGPTCardSelectionCannotUseUnmarkedCard(t *testing.T) {
 	}
 	if _, _, err := client.OwnerCDKRedeem(ctx, OwnerCDKRedeemRequest{}, "same-device"); err == nil {
 		t.Fatal("owner redemption must reject fallback selection")
+	}
+}
+
+func TestOpenCardAndSetCardRemark(t *testing.T) {
+	var openReq OpenCardRequest
+	var gotIdemKey string
+	var remarkBody map[string]string
+
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("X-API-Key") != "owner-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/openapi/v1/cards/open":
+			gotIdemKey = r.Header.Get("Idempotency-Key")
+			if err := json.NewDecoder(r.Body).Decode(&openReq); err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprint(w, `{"code":0,"data":{"id":998,"product_code":"P5378OX","issuer":"one","status":"ACTIVE"}}`)
+		case r.Method == http.MethodPut && r.URL.Path == "/openapi/v1/cards/998/remark":
+			if err := json.NewDecoder(r.Body).Decode(&remarkBody); err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprint(w, `{"code":0,"msg":"已保存"}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer app.Close()
+
+	client := New(Config{SiteBase: app.URL, APIKey: "owner-key"})
+	opened, err := client.OpenCard(context.Background(), "open-idem-1", OpenCardRequest{
+		ProductCode: "P5378OX",
+		FirstName:   "GPT",
+		LastName:    "Direct",
+		InitAmount:  10,
+	})
+	if err != nil {
+		t.Fatalf("OpenCard failed: %v", err)
+	}
+	if opened.ID != 998 || gotIdemKey != "open-idem-1" || openReq.ProductCode != "P5378OX" || openReq.InitAmount != 10 {
+		t.Fatalf("unexpected open result=%+v req=%+v idem=%q", opened, openReq, gotIdemKey)
+	}
+	if err := client.SetCardRemark(context.Background(), 998, " GPT "); err != nil {
+		t.Fatalf("SetCardRemark failed: %v", err)
+	}
+	if remarkBody["remark"] != "GPT" {
+		t.Fatalf("unexpected remark payload: %+v", remarkBody)
+	}
+}
+
+func TestResolveAutoOpenGPTProductsPriorityAndEligibility(t *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/openapi/v1/products":
+			fmt.Fprint(w, `{"code":0,"data":[
+				{"product_code":"P_DISABLED","issuer":"one","min_amount":5,"max_amount":500},
+				{"product_code":"P_NO_AUTO","issuer":"one","min_amount":5,"max_amount":500},
+				{"product_code":"P_SUSPENDED","issuer":"one","min_amount":5,"max_amount":500,"suspended_at":"2026-12-01T00:00:00Z"},
+				{"product_code":"P_REMAIN","issuer":"three","bin":"400001","min_amount":15,"max_amount":500,"google_chatgpt_blocked":false},
+				{"product_code":"P_RULE_BIN","issuer":"two","bin":"455555","min_amount":12,"max_amount":500,"google_chatgpt_blocked":true},
+				{"product_code":"P_PREF","issuer":"one","bin":"537872","min_amount":10,"max_amount":500,"google_chatgpt_blocked":true}
+			]}`)
+		case "/openapi/v1/gpt-direct/card-products":
+			fmt.Fprint(w, `{"code":0,"data":[
+				{"product_code":"P_DISABLED","issuer":"one","bin":"111111","enabled":false,"suspended":false,"channel_open":true,"auto_open_allowed":true,"usable":false},
+				{"product_code":"P_NO_AUTO","issuer":"one","bin":"222222","enabled":true,"suspended":false,"channel_open":true,"auto_open_allowed":false,"usable":true},
+				{"product_code":"P_REMAIN","issuer":"three","bin":"400001","enabled":true,"suspended":false,"channel_open":true,"auto_open_allowed":true,"usable":true},
+				{"product_code":"P_RULE_BIN","issuer":"two","bin":"455555","enabled":true,"suspended":false,"channel_open":true,"auto_open_allowed":true,"usable":true},
+				{"product_code":"P_PREF","issuer":"one","bin":"537872","enabled":true,"suspended":false,"channel_open":true,"auto_open_allowed":true,"usable":true}
+			]}`)
+		case "/openapi/v1/gpt-direct/card-rules":
+			fmt.Fprint(w, `{"code":0,"data":{"product":"gpt","select_priority":[
+				{"issuer":"two","segment_type":"bin","segment_key":"455555"},
+				{"issuer":"one","segment_type":"product","segment_key":"P_NO_AUTO"}
+			]}}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer app.Close()
+
+	client := New(Config{SiteBase: app.URL, APIKey: "owner-key"})
+	got, err := client.ResolveAutoOpenGPTProducts(context.Background(), []string{"P_PREF"}, false)
+	if err != nil {
+		t.Fatalf("ResolveAutoOpenGPTProducts failed: %v", err)
+	}
+	var codes []string
+	for _, p := range got {
+		codes = append(codes, p.ProductCode)
+	}
+	want := []string{"P_PREF", "P_RULE_BIN", "P_REMAIN"}
+	if !reflect.DeepEqual(codes, want) {
+		t.Fatalf("product order = %v, want %v", codes, want)
+	}
+
+	strictGot, err := client.ResolveAutoOpenGPTProducts(context.Background(), []string{"P_PREF"}, true)
+	if err != nil {
+		t.Fatalf("strict ResolveAutoOpenGPTProducts failed: %v", err)
+	}
+	if len(strictGot) != 1 || strictGot[0].ProductCode != "P_PREF" {
+		t.Fatalf("strict result = %+v", strictGot)
 	}
 }
