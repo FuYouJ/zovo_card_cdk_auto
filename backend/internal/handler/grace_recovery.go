@@ -26,5 +26,12 @@ func PublicCDKGraceRecovery(c *gin.Context) {
 		c.JSON(502, gin.H{"error": "暂时无法确认处理结果，请重新检测账号，不要重复取消"})
 		return
 	}
+	if status >= 200 && status < 300 {
+		if pfTok := extractJSONString(raw, "preflight_token"); pfTok != "" {
+			rememberOwnerPreflight(c.Request.Context(), body.RedemptionToken, deviceFrom(c), pfTok)
+		} else if pfTok := extractJSONNestedString(raw, "data", "preflight_token"); pfTok != "" {
+			rememberOwnerPreflight(c.Request.Context(), body.RedemptionToken, deviceFrom(c), pfTok)
+		}
+	}
 	proxyPublicJSON(c, status, raw)
 }

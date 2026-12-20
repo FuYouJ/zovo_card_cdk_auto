@@ -180,7 +180,15 @@ func createTables() error {
 			plan TEXT NOT NULL,
 			expires_at INTEGER NOT NULL,
 			card_id INTEGER NOT NULL DEFAULT 0,
-			preflight_digest TEXT NOT NULL DEFAULT ''
+			preflight_digest TEXT NOT NULL DEFAULT '',
+			code_digest TEXT NOT NULL DEFAULT '',
+			verified_preflight_digest TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE TABLE IF NOT EXISTS cdk_owner_code_cards (
+			code_digest TEXT PRIMARY KEY,
+			plan TEXT NOT NULL,
+			card_id INTEGER NOT NULL,
+			created_at INTEGER NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS cdk_owner_redeem_session_expires ON cdk_owner_redeem_sessions(expires_at)`,
 		`CREATE TABLE IF NOT EXISTS cdk_session_bindings (
@@ -300,6 +308,9 @@ func createTables() error {
 	if err := migrateCardplatformCDKRegionCol(); err != nil {
 		return fmt.Errorf("migrate cardplatform CDK region: %w", err)
 	}
+	if err := migrateCDKOwnerSessionCols(); err != nil {
+		return fmt.Errorf("migrate cdk owner session cols: %w", err)
+	}
 	if err := ensureDefaultAdmin(); err != nil {
 		return err
 	}
@@ -318,6 +329,26 @@ func migrateCardplatformCDKStatusCol() error {
 	}
 	_, err = DB.Exec(`ALTER TABLE cardplatform_cdk_codes ADD COLUMN status TEXT DEFAULT ''`)
 	return err
+}
+
+func migrateCDKOwnerSessionCols() error {
+	if DB == nil {
+		return nil
+	}
+	for _, col := range []string{"code_digest", "verified_preflight_digest"} {
+		var n int
+		err := DB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('cdk_owner_redeem_sessions') WHERE name=?`, col).Scan(&n)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			continue
+		}
+		if _, err := DB.Exec(`ALTER TABLE cdk_owner_redeem_sessions ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // legacySHA256 是旧的（不安全）哈希算法，仅用于兼容历史数据并在登录时升级为 bcrypt。

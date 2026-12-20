@@ -38,11 +38,15 @@ type cdkLookupResult struct {
 // LookupCDKStatus POST /api/v1/lookup/cdk（GET 兼容已有调用方）。
 func LookupCDKStatus(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
+	if !enforcePublicRateLimit(c, lookupRateLimiter) {
+		return
+	}
 	code := strings.TrimSpace(c.Query("code"))
 	if code == "" {
 		code = c.Query("cdk_code")
 	}
 	if c.Request.Method == http.MethodPost {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<10)
 		var req struct {
 			Code string `json:"code"`
 		}
@@ -82,6 +86,10 @@ func LookupCDKStatus(c *gin.Context) {
 // body: { "codes": ["SXC-…"], "text": "可选整段粘贴" }
 func LookupCDKStatusBatch(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
+	if !enforcePublicRateLimit(c, lookupBatchRateLimiter) {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
 	var req struct {
 		Codes []string `json:"codes"`
 		Text  string   `json:"text"`

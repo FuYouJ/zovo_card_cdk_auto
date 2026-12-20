@@ -1025,6 +1025,10 @@ func proxyPublicJSON(c *gin.Context, status int, raw json.RawMessage) {
 
 // PublicCDKPreview POST /api/v1/public/cdk/preview
 func PublicCDKPreview(c *gin.Context) {
+	if !enforcePublicRateLimit(c, previewRateLimiter) {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
 	var body map[string]any
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
@@ -1040,7 +1044,7 @@ func PublicCDKPreview(c *gin.Context) {
 	// 成功时记下 code ↔ redemption_token，供后续绑定 session / 账单查卡密
 	if st >= 200 && st < 300 {
 		if strings.TrimSpace(os.Getenv(restrictedCDKRemarkEnv)) != "" {
-			if err := rememberOwnerPreview(c.Request.Context(), raw, deviceFrom(c)); err != nil {
+			if err := rememberOwnerPreviewForCode(c.Request.Context(), code, raw, deviceFrom(c)); err != nil {
 				c.JSON(http.StatusBadGateway, gin.H{"error": "暂时无法核对卡密套餐，请稍后重试。"})
 				return
 			}
@@ -1058,6 +1062,10 @@ func PublicCDKPreview(c *gin.Context) {
 
 // PublicCDKPreflight POST /api/v1/public/cdk/preflight
 func PublicCDKPreflight(c *gin.Context) {
+	if !enforcePublicRateLimit(c, preflightRateLimiter) {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
 	var body map[string]any
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
@@ -1069,32 +1077,45 @@ func PublicCDKPreflight(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
-	// 预检成功：把 credential.session 绑到卡密（账单页可凭卡密查）
-	// 即便上游返回非 2xx，只要本地能解析到 session 也尽量落库，方便后续账单查询。
-	tok := str(body["redemption_token"])
-	if tok == "" {
-		tok = extractJSONString(raw, "redemption_token", "token")
-	}
-	code := str(body["code"])
-	if code == "" {
-		if found, err := db.FindCodeByRedemptionToken(tok); err == nil && found != "" {
-			code = found
+	// 仅在上游预检返回 2xx 时写入 verified preflight 和 session 绑定，防止匿名请求污染/撑爆本地数据库。
+	if st >= 200 && st < 300 {
+		tok := str(body["redemption_token"])
+		if tok == "" {
+			tok = extractJSONString(raw, "redemption_token", "token")
 		}
-	}
-	sess := extractCredentialSession(body["credential"])
-	// 只给 GPT session 绑卡密（账单页查 ChatGPT 发票用）；X/Grok/Claude 等登录态不落本站库。
-	if sess != "" && !cardplatform.IsXPremiumCredential(sess) && !cardplatform.IsGrokCredential(sess) && !cardplatform.IsClaudeCredential(sess) && (code != "" || tok != "") {
-		if err := db.BindCDKSession(code, tok, sess); err != nil {
-			log.Printf("[cdk-preflight] bind session failed code=%s tok=%s: %v", code, shortTok(tok), err)
+		if pfTok := extractJSONString(raw, "preflight_token"); pfTok != "" {
+			rememberOwnerPreflight(c.Request.Context(), tok, deviceFrom(c), pfTok)
+		} else if pfTok := extractJSONNestedString(raw, "data", "preflight_token"); pfTok != "" {
+			rememberOwnerPreflight(c.Request.Context(), tok, deviceFrom(c), pfTok)
 		}
-	} else if st >= 200 && st < 300 {
-		log.Printf("[cdk-preflight] no session to bind (mode may be mailbox) tok=%s", shortTok(tok))
+		code := ""
+		if tok != "" {
+			if found, err := db.FindCodeByRedemptionToken(tok); err == nil && found != "" {
+				code = found
+			}
+		}
+		if code == "" {
+			code = str(body["code"])
+		}
+		sess := extractCredentialSession(body["credential"])
+		// 只给 GPT session 绑卡密（账单页查 ChatGPT 发票用）；X/Grok/Claude 等登录态不落本站库。
+		if sess != "" && !cardplatform.IsXPremiumCredential(sess) && !cardplatform.IsGrokCredential(sess) && !cardplatform.IsClaudeCredential(sess) && (code != "" || tok != "") {
+			if err := db.BindCDKSession(code, tok, sess); err != nil {
+				log.Printf("[cdk-preflight] bind session failed code=%s tok=%s: %v", code, shortTok(tok), err)
+			}
+		} else {
+			log.Printf("[cdk-preflight] no session to bind (mode may be mailbox) tok=%s", shortTok(tok))
+		}
 	}
 	proxyPublicJSON(c, st, raw)
 }
 
 // PublicCDKRedeem POST /api/v1/public/cdk/redeem
 func PublicCDKRedeem(c *gin.Context) {
+	if !enforcePublicRateLimit(c, redeemRateLimiter) {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
 	var body map[string]any
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})

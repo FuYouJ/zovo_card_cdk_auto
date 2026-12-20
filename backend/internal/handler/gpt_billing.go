@@ -82,6 +82,10 @@ func queryAccounthubInvoices(email string) (*acchubInvoiceResp, error) {
 //  2. token_input / session — 直接贴 session / accessToken
 func SessionBillingCheck(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
+	if !enforcePublicRateLimit(c, billingRateLimiter) {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
 	var req struct {
 		TokenInput string `json:"token_input"`
 		Session    string `json:"session"`
