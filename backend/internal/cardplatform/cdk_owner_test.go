@@ -174,3 +174,36 @@ func TestResolveAutoOpenGPTProductsPriorityAndEligibility(t *testing.T) {
 		t.Fatalf("strict result = %+v", strictGot)
 	}
 }
+
+func TestActiveCardRemarksWithPrefix(t *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/openapi/v1/cards" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fmt.Fprint(w, `{"code":0,"data":{"total":5,"list":[
+			{"id":1,"remark":" GPT ","status":"ACTIVE"},
+			{"id":2,"remark":"gpt-pro100","status":"ACTIVE"},
+			{"id":3,"remark":" GpT-01 ","status":"ACTIVE"},
+			{"id":4,"remark":"other gpt","status":"ACTIVE"},
+			{"id":5,"remark":"gpt-pro200","status":"FROZEN"}
+		]}}`)
+	}))
+	defer app.Close()
+
+	client := New(Config{SiteBase: app.URL, APIKey: "owner-key"})
+	remarks, err := client.ActiveCardRemarksWithPrefix(context.Background(), "GPT")
+	if err != nil {
+		t.Fatalf("ActiveCardRemarksWithPrefix failed: %v", err)
+	}
+	want := map[int64]string{
+		1: "GPT",
+		2: "gpt-pro100",
+		3: "GpT-01",
+	}
+	if !reflect.DeepEqual(remarks, want) {
+		t.Fatalf("remarks = %+v, want %+v", remarks, want)
+	}
+}

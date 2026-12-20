@@ -10,14 +10,14 @@ import (
 	"strings"
 )
 
-func (c *Client) ActiveCardsWithRemarkPrefix(ctx context.Context, prefix string) (map[int64]bool, error) {
+func (c *Client) ActiveCardRemarksWithPrefix(ctx context.Context, prefix string) (map[int64]string, error) {
 	prefix = strings.TrimSpace(prefix)
 	if prefix == "" {
 		return nil, errors.New("owner card remark prefix is empty")
 	}
 	lowerPrefix := strings.ToLower(prefix)
 	const pageSize = 100
-	cards := make(map[int64]bool)
+	cards := make(map[int64]string)
 	seen := make(map[int64]bool)
 	for page := 1; page <= 100; page++ {
 		query := url.Values{
@@ -44,8 +44,9 @@ func (c *Client) ActiveCardsWithRemarkPrefix(ctx context.Context, prefix string)
 				return nil, errors.New("inconsistent owner card inventory")
 			}
 			seen[item.ID] = true
-			if item.Status == "ACTIVE" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(item.Remark)), lowerPrefix) {
-				cards[item.ID] = true
+			trimmedRemark := strings.TrimSpace(item.Remark)
+			if item.Status == "ACTIVE" && strings.HasPrefix(strings.ToLower(trimmedRemark), lowerPrefix) {
+				cards[item.ID] = trimmedRemark
 			}
 		}
 		if len(seen) == *data.Total {
@@ -56,6 +57,18 @@ func (c *Client) ActiveCardsWithRemarkPrefix(ctx context.Context, prefix string)
 		}
 	}
 	return nil, errors.New("owner card inventory incomplete")
+}
+
+func (c *Client) ActiveCardsWithRemarkPrefix(ctx context.Context, prefix string) (map[int64]bool, error) {
+	remarks, err := c.ActiveCardRemarksWithPrefix(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	cards := make(map[int64]bool, len(remarks))
+	for id := range remarks {
+		cards[id] = true
+	}
+	return cards, nil
 }
 
 func (c *Client) PickExistingGPTCard(ctx context.Context, plan string, allowed map[int64]bool) (int64, error) {
